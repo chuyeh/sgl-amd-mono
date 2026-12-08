@@ -15,11 +15,11 @@ what the runtime does for a routed step, checking the draft's attention backend
 ("qsa") once per step mode. It can move to SGLang if a later monokernel API
 routes a draft's own steps.
 
-Every draft extend and draft decode step of 1 to 8 requests runs the launch: one
+Every draft extend and draft decode step at a covered width runs the launch: one
 the launch cannot read raises instead of running SGLang's forward; larger steps
 run SGLang's forward. ``_build`` turns SGLang's QSA MTP index sharing off for the
 draft: with it on, SGLang's draft decode reuses the selection its own draft extend
-stored, which a launched extend never writes, so a batch growing past 8 requests
+stored, which a launched extend never writes, so a batch growing past the limit
 would decode with a stale selection. SGLang's capture check never sees a draft
 step, so this module logs each draft key the first time it launches. Check mode
 (``SGLANG_AMD_MONO_CHECK``) does not cover the draft yet, and fault injection arms
@@ -31,7 +31,7 @@ normalized and projected), the QSA decoder layer and the draft's mixer;
 ``_Draft.forward`` returns what ``Qwen4ExpForCausalLMMTP.forward`` does. The
 weights are SGLang's, read in place, except the copies logged at startup: the
 hyper-connection mixers, router and input-fusion projections packed for the MFMA
-tiles, and the FP8 projections SGLang keeps row-major, zero-padded in AITER's
+tiles, and the Quark FP8 projections SGLang keeps row-major, zero-padded in AITER's
 shuffle.
 """
 
@@ -124,10 +124,13 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
 
     from sgl_amd_mono.qwen38_flash_next.gfx950 import weights
 
+    block_fp8 = target._block_fp8(hf_config)
+    if block_fp8 is None:
+        return [target._QUANTIZATION_REASON]
     reasons = []
     if get_parallel().tp_size != 1:
         reasons.append("the draft launch runs the MTP layer on one GPU")
-    return reasons + weights.mtp_reasons(model)
+    return reasons + weights.mtp_reasons(model, block_fp8=block_fp8)
 
 
 def _step_backend() -> Optional[str]:
@@ -283,9 +286,11 @@ def _build(model, hf_config, ctx) -> _Draft:
     from sgl_amd_mono.qwen38_flash_next.gfx950 import weights
     from sgl_amd_mono.qwen38_flash_next.gfx950.runner import DraftRunner
 
+    block_fp8 = target._block_fp8(hf_config)
+    assert block_fp8 is not None
     _turn_off_mtp_index_share(hf_config)
     params = weights.param_ptrs(model)
-    views = weights.mtp_views(model, ctx.copies, params)
+    views = weights.mtp_views(model, ctx.copies, params, block_fp8=block_fp8)
     layer = model.model.layers[0]
     rope = layer.rotary_emb
     runner = DraftRunner(
@@ -294,12 +299,13 @@ def _build(model, hf_config, ctx) -> _Draft:
         cos_sin=lambda: rope.cos_sin_cache_as(torch.bfloat16),
         layer_id=layer.attn.layer_id,
         ntok_extend=target.TOKENS,
-        max_reqs=target.MAX_R,
+        max_reqs=target._serving_max_reqs(hf_config),
         eos_token_id=int(target._text(hf_config).eos_token_id),
         device=model.model.embed_tokens.weight.device,
         # SGLANG_AMD_MONO_FAULT_INJECT stalls the target's launches only, so the
         # fault-injection test knows which launch stopped
         fault=None,
+        block_fp8=block_fp8,
     )
     runner.set_deadline(ctx.deadline_s)
     draft = _Draft(model, runner)

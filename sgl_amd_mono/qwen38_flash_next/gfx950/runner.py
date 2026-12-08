@@ -127,11 +127,12 @@ PLE_LAUNCH = 1  # the launch whose first layer (1) carries the PLE
 class _Base:
     """The buffers both runners share: scratch mailboxes, the epoch, the tables."""
 
-    def __init__(self, device, eos_token_id: int, fault):
+    def __init__(self, device, eos_token_id: int, fault, block_fp8: bool):
         ensure_writable_flydsl_cache()
         self.device = device
         self.eos_token_id = int(eos_token_id)
         self.fault_site, self.fault_after = fault or (0, 0)
+        self.block_fp8 = block_fp8
         self.epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=device)
         self._kernels: dict = {}  # MonoBuild -> launcher
         self._tables: dict = {}  # step tensors -> (tables, keys)
@@ -185,6 +186,7 @@ class _Base:
             eos_token_id=self.eos_token_id,
             fault_site=self.fault_site,
             fault_after=self.fault_after,
+            block_fp8=self.block_fp8,
             **kw,
         )
 
@@ -274,8 +276,9 @@ class VerifyRunner(_Base):
         eos_token_id: int,
         device,
         fault=None,
+        block_fp8: bool = False,
     ):
-        super().__init__(device, eos_token_id, fault)
+        super().__init__(device, eos_token_id, fault, block_fp8)
         self.kinds, self.layers, self.final, self.ngram = kinds, layers, final, ngram
         self.embed_w = embed_w
         self.cos_sin = cos_sin  # () -> SGLang's bf16 RoPE table (a cached cast)
@@ -578,8 +581,9 @@ class DraftRunner(_Base):
         eos_token_id: int,
         device,
         fault=None,
+        block_fp8: bool = False,
     ):
-        super().__init__(device, eos_token_id, fault)
+        super().__init__(device, eos_token_id, fault, block_fp8)
         self.views, self.embed_w, self.cos_sin = views, embed_w, cos_sin
         self.layer_id = layer_id
         self.L_ext, self.max_reqs = int(ntok_extend), int(max_reqs)
