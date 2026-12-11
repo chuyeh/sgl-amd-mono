@@ -213,9 +213,11 @@ which the draft never runs, so `draft.py` installs a wrapper in front of the dra
 decides by forward mode, batch size, row count and the hidden-state buffer (contiguous bf16 `[rows, 10240]`) only,
 so a captured CUDA graph replays the decision made at capture. It checks the draft's attention backend (`qsa`) once
 per step mode and logs each draft key at its first launch. A draft step at a covered width the launch cannot read
-raises instead of running SGLang's draft forward. `_build` turns SGLang's QSA MTP index sharing off for the draft:
-with it on, SGLang's draft decode reuses the selection SGLang's draft extend stored, which a launched extend never
-writes, so a batch growing past the checkpoint's request limit would decode on a stale selection.
+raises instead of running SGLang's draft forward. With FP8, when SGLang enables QSA MTP index sharing, the draft
+extend writes the last accepted row's compact logical token indices and sequence length to SGLang's shared
+request slots. Draft decode reads that selection, adds the newly drafted positions, and skips index scoring
+and top-k. Both monokernel and SGLang steps use the same slots when a batch crosses the request limit.
+MXFP4 keeps index sharing off.
 
 `DraftRunner` reads the input ids, and hidden states that are not the previous draft step's output, from copies at
 fixed addresses, and writes each step's streams to the one of two buffers its input does not overlap, so the tables
@@ -254,7 +256,8 @@ a warmup builds are the ones its graph capture finds.
   the error words zero, writes only its own pool rows, also from a CUDA graph, which replays an unpadded step bitwise
   and a padded one's layer 0-3 states but KV slot 0 (see Limitations); the prelude's n-gram embedding and context are
   bitwise a torch reference's. Every MoE block is checked against an f32 router and a reference MoE (torch for
-  MXFP4, SGLang's block-FP8 GEMM for FP8). FP8 also checks the BF16 input projections and MoE gate/up activations.
+  MXFP4, SGLang's block-FP8 GEMM for FP8). FP8 also checks the BF16 input projections, MoE gate/up activations,
+  and that draft index sharing writes SGLang's logical indices and replays the extend–decode pair.
 - **Check mode** (`SGLANG_AMD_MONO_CHECK=1`): at build, the weights the launches read of layers 0, 1 and 3 (and
   experts 0, 255, 511 and, for Quark, the shared expert) are compared exactly against the checkpoint's safetensors. Then
   every eager routed verify step first runs SGLang's forward on the same inputs (restoring the committed GDN and PLE

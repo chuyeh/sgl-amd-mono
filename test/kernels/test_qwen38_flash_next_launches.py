@@ -659,3 +659,68 @@ def test_draft_step(draft, requests, rows):
         _check_moe(draft.runner, key, tag, draft.blocks)
 
     _run_step(draft, b, lambda: draft.runner.launch(b, hs), check)
+
+
+@pytest.mark.parametrize("draft", [True], indirect=True, ids=["block-fp8"])
+@pytest.mark.parametrize("requests", [1, FP8_MAX_R])
+def test_draft_index_share(draft, requests):
+    from sglang.srt.layers.attention.qsa.kernel import torch_expand_qsa_block_indices
+    from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+        QSAMTPSharedSparseIndices,
+    )
+    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+    pools, runner = draft.pools, draft.runner
+    pools.install()
+    pools.restore(draft.snap)
+    shared = QSAMTPSharedSparseIndices(
+        layer_ids=[0],
+        num_requests=pools.req_to_token.shape[0],
+        token_topk=LY.MTP_INDEX_WIDTH,
+        tail_width=L,
+        device=DEV,
+    )
+    buffers = (shared.indices, shared.captured_len)
+    extend, decode = step_batch(requests, L), step_batch(requests, 1)
+    extend.forward_mode, decode.forward_mode = (
+        ForwardMode.DRAFT_EXTEND_V2,
+        ForwardMode.DECODE,
+    )
+    accept = torch.arange(1, requests + 1, dtype=torch.int32, device=DEV)
+    extend.spec_info = SimpleNamespace(num_front_tokens=0, num_accept_tokens=accept)
+    decode.positions.add_(accept)
+    decode.out_cache_loc.add_(accept)
+    hs = torch.randn(requests * L, HC_DIM, generator=gen(11), device=DEV).bfloat16()
+
+    def check(key, tag):
+        counts = _mailbox(
+            runner, key, 0, "sel", requests * L * LY.SEL_STRIDE, tag, False
+        )
+        sel = counts[0].view(-1, LY.SEL_STRIDE)
+        rows = torch.arange(requests, device=DEV) * L + accept - 1
+        blocks = sel[rows, :1024:2]
+        blocks = torch.where(
+            torch.arange(512, device=DEV) < sel[rows, 1024, None], blocks, -1
+        )
+        seq = extend.positions[rows] + 1
+        expected = torch_expand_qsa_block_indices(blocks, seq - 1, seq, 4, 2048)
+        assert torch.equal(
+            shared.indices[0, extend.req_pool_indices, : LY.MTP_INDEX_WIDTH], expected
+        )
+        assert torch.equal(shared.captured_len[0, extend.req_pool_indices], seq)
+
+    with _after_each_launch(runner, check):
+        runner.launch(extend, hs, buffers)
+    eager = [x.clone() for x in runner.launch(decode, hs[:requests], buffers)]
+    pools.restore(draft.snap)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        runner.launch(extend, hs, buffers)
+        replay = runner.launch(decode, hs[:requests], buffers)
+    shared.indices.fill_(-1)
+    shared.captured_len.zero_()
+    graph.replay()
+    assert not any(err := _error_words(runner)), err
+    assert all(x.isfinite().all() for x in eager)
+    assert all(_same(x, y) for x, y in zip(eager, replay))
+    pools.restore(draft.snap)

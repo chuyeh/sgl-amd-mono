@@ -199,6 +199,12 @@ G_MTP_HIN = 20
 # pre_fc_norm_embedding [HIDDEN], pre_fc_norm_hidden [HC_DIM] (bf16)
 G_MTP_PE, G_MTP_PH = 21, 22
 G_MTP_FCE, G_MTP_FCH = 23, 24  # packed bf16 fc_embedding / fc_hidden [HIDDEN, HIDDEN]
+# SGLang's shared draft selection: logical token indices and captured sequence
+# length, indexed by request pool slot, plus the per-request bonus-inclusive accept count.
+G_MTP_INDICES, G_MTP_CAPTURED_LEN, G_MTP_ACCEPT = 25, 26, 27
+MTP_INDEX_WIDTH = (
+    ATT_CHUNKS - 1
+) * ATT_CHUNK + 3  # selected blocks and uncompressed tail
 NGRAM_HEADS, NGRAM_DIM, HEADS_PER_NGRAM = 16, 160, 8
 PRELUDE_CTA0 = 224  # CTAs [224, 224 + T): PLE n-gram rows of verify row t
 CONV_SLOT_BYTES = 10240 * 3 * 2  # bf16 [10240, 3] per mamba slot

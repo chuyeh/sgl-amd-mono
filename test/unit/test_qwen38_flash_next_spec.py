@@ -108,7 +108,7 @@ def test_the_draft_spec_declares_the_drafts_own_backend():
 
 
 # ---------------------------------------------------------------- draft steps
-SHARES_MTP_SPARSE_INDICES = mtp._shares_mtp_sparse_indices
+MTP_SPARSE_INDICES = mtp._mtp_sparse_indices
 
 
 @pytest.fixture(autouse=True)
@@ -116,19 +116,22 @@ def _qsa_steps(monkeypatch):
     """Draft steps run on the draft's QSA backend with index sharing off, as on a
     server."""
     monkeypatch.setattr(mtp, "_step_backend", lambda: "qsa")
-    monkeypatch.setattr(mtp, "_shares_mtp_sparse_indices", lambda: False)
+    monkeypatch.setattr(mtp, "_mtp_sparse_indices", lambda: None)
 
 
 class _DraftRunner:
     """A DraftRunner whose launch records the steps it took."""
 
     L_ext, max_reqs = q38.TOKENS, q38.MAX_R
+    block_fp8 = False
 
     def __init__(self):
         self.launched = []
+        self.mtp_state = None
 
-    def launch(self, fb, hidden_states):
+    def launch(self, fb, hidden_states, mtp_state):
         self.launched.append((fb.forward_mode.name, int(fb.batch_size)))
+        self.mtp_state = mtp_state
         return "x", "hc"
 
 
@@ -326,7 +329,7 @@ class _QsaBackend:
 def test_a_draft_step_on_shared_sparse_indices_is_refused(monkeypatch, hybrid):
     from sglang.srt.model_executor import forward_context
 
-    monkeypatch.setattr(mtp, "_shares_mtp_sparse_indices", SHARES_MTP_SPARSE_INDICES)
+    monkeypatch.setattr(mtp, "_mtp_sparse_indices", MTP_SPARSE_INDICES)
     backend = _QsaBackend(shared=None)
     step_backend = SimpleNamespace(full_attn_backend=backend) if hybrid else backend
     monkeypatch.setattr(forward_context, "get_attn_backend", lambda: step_backend)
@@ -341,6 +344,23 @@ def test_a_draft_step_on_shared_sparse_indices_is_refused(monkeypatch, hybrid):
     with pytest.raises(ValueError, match="shares one sparse selection"):
         lm.forward(fb.input_ids, "p", fb)
     assert runner.launched == [("DECODE", 2)]
+
+
+def test_fp8_draft_uses_the_active_backend_index_buffers(monkeypatch):
+    lm, runner = _wrapped()
+    runner.block_fp8 = True
+    runner.max_reqs = q38.FP8_MAX_R
+    state = SimpleNamespace(indices=object(), captured_len=object())
+    get_state = mock.Mock(return_value=state)
+    monkeypatch.setattr(mtp, "_mtp_sparse_indices", get_state)
+    for mode, R, rows in (("DRAFT_EXTEND_V2", 2, 8), ("DECODE", 2, 2)):
+        fb = _step(mode, R, rows)
+        lm.forward(fb.input_ids, "p", fb)
+        assert runner.mtp_state == (state.indices, state.captured_len)
+    R = q38.FP8_MAX_R + 1
+    fb = _step("DECODE", R, R)
+    assert lm.forward(fb.input_ids, "p", fb) == "the model's forward"
+    assert get_state.call_count == 2
 
 
 def test_the_draft_writes_the_buffer_its_input_does_not_overlap():
@@ -363,7 +383,10 @@ def test_the_draft_reads_new_hidden_states_from_a_fixed_address(monkeypatch):
     r.x_buf = torch.zeros(S, 8, dtype=torch.bfloat16)
     r.scratch = r.epoch = torch.zeros(4, dtype=torch.int32)
     read = []
-    r.prepare_step = lambda fb, hs: (read.append(hs.data_ptr()), (r.scratch, None))[1]
+    r.prepare_step = lambda fb, hs, state: (
+        read.append(hs.data_ptr()),
+        (r.scratch, None),
+    )[1]
     r.kernel = lambda build: lambda *a, **kw: None
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
     fb = SimpleNamespace(input_ids=torch.arange(2))
@@ -387,6 +410,7 @@ def test_build_installs_the_wrapper(monkeypatch, caplog, block_fp8):
             # fault injection arms the target's launches only
             assert kw["fault"] is None
             assert kw["block_fp8"] is block_fp8
+            self.block_fp8 = block_fp8
 
         def set_deadline(self, s):
             pass
@@ -411,12 +435,15 @@ def test_build_installs_the_wrapper(monkeypatch, caplog, block_fp8):
     fb = _step("DECODE", 1, 1)
     lm.forward(fb.input_ids, "p", fb)
     assert draft.runner.launched == [("DECODE", 1)] and lm.ran == []
-    # the draft worker reads the flag after the build: sharing off, on both levels
-    assert hf_config.text_config.index_share_for_mtp_iteration is False
-    assert hf_config.index_share_for_mtp_iteration is False
-    assert "QSA MTP index sharing off (index_share_for_mtp_iteration True" in (
-        caplog.text
-    )
+    # SGLang reads the flag after the build. FP8 can publish its selection;
+    # MXFP4 keeps sharing disabled on both config levels.
+    assert hf_config.text_config.index_share_for_mtp_iteration is block_fp8
+    if not block_fp8:
+        assert hf_config.index_share_for_mtp_iteration is False
+        assert (
+            "QSA MTP index sharing off (index_share_for_mtp_iteration True"
+            in caplog.text
+        )
 
 
 def test_the_draft_worker_reads_index_sharing_off_after_the_build():
@@ -514,12 +541,12 @@ def test_fp8_routes_narrow_verify_but_keeps_larger_stock_graphs(monkeypatch, res
     monkeypatch.setattr(runtime_context, "process_model_config", lambda: target)
 
     widths = q38.SPEC.widths("gfx950")
-    assert widths == (4, 8)
+    assert widths == tuple(range(4, 4 * q38.FP8_MAX_R + 1, 4))
     # SGLang routes the family spec registered for the architecture
     assert family.SPEC.widths("gfx950") == widths
     assert covered_capture_sizes(
         widths=widths, tokens_per_request=4, sizes=[1, 4, 8, 16]
-    ) == [1, 2, 4, 8, 16]
+    ) == sorted({*range(1, q38.FP8_MAX_R + 1), 4, 8, 16})
     target.hf_config = VL
     assert q38.SPEC.widths("gfx950") == q38.WIDTHS
 

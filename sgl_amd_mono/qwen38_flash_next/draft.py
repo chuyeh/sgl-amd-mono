@@ -17,10 +17,9 @@ routes a draft's own steps.
 
 Every draft extend and draft decode step at a covered width runs the launch: one
 the launch cannot read raises instead of running SGLang's forward; larger steps
-run SGLang's forward. ``_build`` turns SGLang's QSA MTP index sharing off for the
-draft: with it on, SGLang's draft decode reuses the selection its own draft extend
-stored, which a launched extend never writes, so a batch growing past the limit
-would decode with a stale selection. SGLang's capture check never sees a draft
+run SGLang's forward. The FP8 draft shares QSA indices with SGLang when the
+backend enables sharing. The MXFP4 draft does not publish shared indices, so
+``_build`` disables sharing for it. SGLang's capture check never sees a draft
 step, so this module logs each draft key the first time it launches. Check mode
 (``SGLANG_AMD_MONO_CHECK``) does not cover the draft yet, and fault injection arms
 the target's launches only.
@@ -98,7 +97,11 @@ SGLANG_READS = {
     "srt/layers/attention/base_attn_backend.py": ("decode_attention_backend_str",),
     # resolve_qsa_sparse_backend is inlined below: ROCm CI images' SGLang often
     # predates sglang.srt.layers.attention.qsa.glue.resolve_qsa_sparse_backend
-    "srt/layers/attention/qwen_sparse_attn_backend.py": ("_mtp_shared_sparse_indices",),
+    "srt/layers/attention/qwen_sparse_attn_backend.py": (
+        "_mtp_shared_sparse_indices",
+        "indices",
+        "captured_len",
+    ),
     "srt/configs/qwen4_exp.py": ("text_config", "index_share_for_mtp_iteration"),
     # the draft worker reads the flag from the draft's config, text_config first,
     # when it sets up the draft's attention backends, after the draft's build
@@ -175,13 +178,13 @@ def _resolve_qsa_sparse_backend(attn_backend):
     return attn_backend
 
 
-def _shares_mtp_sparse_indices() -> bool:
-    """Whether the current step's QSA backend holds SGLang's shared MTP selection
-    (index sharing on)."""
+def _mtp_sparse_indices():
+    """The current step's QSA backend's shared MTP selection (None: index sharing
+    off)."""
     from sglang.srt.model_executor.forward_context import get_attn_backend
 
     backend = _resolve_qsa_sparse_backend(get_attn_backend())
-    return getattr(backend, "_mtp_shared_sparse_indices", None) is not None
+    return getattr(backend, "_mtp_shared_sparse_indices", None)
 
 
 def _turn_off_mtp_index_share(hf_config) -> None:
@@ -246,9 +249,7 @@ class _Draft:
         )
 
     def check_backend(self, forward_batch) -> None:
-        """Refuse a draft step on an attention backend whose caches the launch does
-        not write, or that shares one QSA selection across the draft steps, once
-        per step mode (what the runtime does for routed steps)."""
+        """Check the backend and cache contract once per step mode."""
         mode = forward_batch.forward_mode.name
         if mode in self.backend_checked:
             return
@@ -259,7 +260,7 @@ class _Draft:
                 f"backend in {sorted(DRAFT_ATTENTION_BACKENDS)}, this {mode} step's "
                 f"is {backend!r}"
             )
-        if _shares_mtp_sparse_indices():
+        if not self.runner.block_fp8 and _mtp_sparse_indices() is not None:
             raise ValueError(
                 f"monokernel {SPEC.name}: this {mode} step's QSA "
                 "backend shares one sparse selection across the MTP draft steps "
@@ -275,7 +276,9 @@ class _Draft:
         if key not in self.seen:
             self.seen.add(key)
             logger.info("monokernel qwen38_flash_next MTP draft runs %s", key)
-        x, hc = self.runner.launch(fb, fb.spec_info.hidden_states)
+        state = _mtp_sparse_indices() if self.runner.block_fp8 else None
+        buffers = (state.indices, state.captured_len) if state is not None else None
+        x, hc = self.runner.launch(fb, fb.spec_info.hidden_states, buffers)
         out = lm.logits_processor(input_ids, x, lm.lm_head, fb)
         lm._set_hc_logits_hidden_states(out, hc, fb)
         return out
@@ -344,7 +347,8 @@ def _build(model, hf_config, ctx):
 
     block_fp8 = target._block_fp8(hf_config)
     assert block_fp8 is not None
-    _turn_off_mtp_index_share(hf_config)
+    if not block_fp8:
+        _turn_off_mtp_index_share(hf_config)
     params = weights.param_ptrs(model)
     views = weights.mtp_views(model, ctx.copies, params, block_fp8=block_fp8)
     layer = model.model.layers[0]

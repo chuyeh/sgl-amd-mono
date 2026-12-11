@@ -83,6 +83,9 @@ class MonoBuild(msgspec.Struct, frozen=True):
     # Native 128x128 block-FP8 experts and BF16 projections, instead of the
     # Quark checkpoint's MXFP4 experts and per-channel FP8 projections.
     block_fp8: bool = False
+    # SGLang's shared draft QSA row stride in int32 elements. Zero means that
+    # SGLang did not enable MTP index sharing for this step.
+    mtp_index_stride: int = 0
 
     def __post_init__(self) -> None:
         kinds = self.layers
@@ -98,6 +101,8 @@ class MonoBuild(msgspec.Struct, frozen=True):
             raise ValueError(f"{self.nreq * self.ntok} rows, past {MAX_T}")
         if self.first_src not in ("global", "embed", "mtp"):
             raise ValueError(f"first_src {self.first_src!r}")
+        if self.mtp_index_stride and (self.first_src != "mtp" or self.plan != "qsa"):
+            raise ValueError("MTP index sharing requires a QSA draft launch")
 
     @property
     def layers(self) -> tuple:
