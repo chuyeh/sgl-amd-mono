@@ -25,6 +25,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 
 import sgl_amd_mono
 from sgl_amd_mono.common.plan import key_tuple
+from sgl_amd_mono.qwen4_exp import spec as family
 from sgl_amd_mono.qwen38_flash_next import (
     HF_CONFIG,
     INDEXER_CONFIG,
@@ -82,7 +83,8 @@ def test_the_plugin_registers_the_target_and_the_draft():
     found, why = registry.find_spec(
         backend=sgl_amd_mono.BACKEND, architectures=[TARGET], isa="gfx950"
     )
-    assert found is q38.SPEC, why
+    # the Qwen4-Exp family spec, which selects this checkpoint's own
+    assert found is family.SPEC and family.model_spec(VL) is q38, why
     found, why = registry.find_spec(
         backend=sgl_amd_mono.BACKEND, architectures=[TARGET], isa="gfx942"
     )
@@ -513,6 +515,8 @@ def test_fp8_routes_narrow_verify_but_keeps_larger_stock_graphs(monkeypatch, res
 
     widths = q38.SPEC.widths("gfx950")
     assert widths == (4, 8)
+    # SGLang routes the family spec registered for the architecture
+    assert family.SPEC.widths("gfx950") == widths
     assert covered_capture_sizes(
         widths=widths, tokens_per_request=4, sizes=[1, 4, 8, 16]
     ) == [1, 2, 4, 8, 16]

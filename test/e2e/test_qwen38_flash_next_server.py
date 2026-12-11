@@ -105,9 +105,15 @@ class TestMonokernelVerify(CustomTestCase):
         # the normal path alone
         logs = _logs(self.logs)
         req_counts = list(range(1, MONO_MAX_R + 1))
+        # SGLang routes the architecture's family spec, which builds this
+        # checkpoint's own
         self.assertIn(
-            "monokernel qwen38_flash_next_hip on gfx950 runs target_verify steps of "
+            "monokernel qwen4_exp_family on gfx950 runs target_verify steps of "
             f"batch size {req_counts} x 4 tokens",
+            logs,
+        )
+        self.assertIn(
+            "monokernel qwen4_exp_family: qwen38_flash_next_hip serves this checkpoint",
             logs,
         )
         # the MTP draft's own steps: SGLang's capture check never sees them, so the
@@ -201,6 +207,8 @@ class TestMonokernelCheck(CustomTestCase):
 
 
 class TestMonokernelFault(CustomTestCase):
+    expect_server_exit = True
+
     def test_a_stalled_wait_stops_the_server_without_tokens(self):
         # past startup (the epoch counts verify steps: 200 of them), the first wait
         # stalls; at the deadline (half the watchdog, 60 s at most) the launch stops
