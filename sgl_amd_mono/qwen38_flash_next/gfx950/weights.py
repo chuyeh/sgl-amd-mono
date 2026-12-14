@@ -338,20 +338,16 @@ def mixer_reasons(mixer) -> list[str]:
 # ---------------------------------------------------------------- views
 def moe_params(experts, *, block_fp8: bool = False) -> dict:
     """SGLang's AITER-shuffled FusedMoE params, read in place."""
+    gu, dn = experts.w13_weight.data, experts.w2_weight.data
     if block_fp8:
-        return {
-            "gu": experts.w13_weight.data,
-            "gu_s": experts.w13_weight_scale_inv.data,
-            "dn": experts.w2_weight.data,
-            "dn_s": experts.w2_weight_scale_inv.data,
-        }
-    m = {
-        "gu": experts.w13_weight.data,
-        "gu_s": experts.w13_weight_scale.data.view(torch.uint8),
-        "dn": experts.w2_weight.data,
-        "dn_s": experts.w2_weight_scale.data.view(torch.uint8),
-    }
-    packing.check_moe_params(m)
+        gu_s = experts.w13_weight_scale_inv.data
+        dn_s = experts.w2_weight_scale_inv.data
+    else:
+        gu_s = experts.w13_weight_scale.data.view(torch.uint8)
+        dn_s = experts.w2_weight_scale.data.view(torch.uint8)
+    m = {"gu": gu, "gu_s": gu_s, "dn": dn, "dn_s": dn_s}
+    if not block_fp8:
+        packing.check_moe_params(m)
     return m
 
 
