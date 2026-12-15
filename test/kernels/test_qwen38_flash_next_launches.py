@@ -586,11 +586,8 @@ def _check_bf16_proj(runner, key, tag, li, layer):
     S = key.nreq * key.ntok
     x = _mailbox(runner, key, li, "a.mixx", S * HIDDEN // 2, tag)[0]
     x = x.view(torch.bfloat16).view(S, HIDDEN)
-    if key.layers[li] == "gdn":
-        name, w = "ip", (layer["ip"], layer["ba"])
-    else:
-        name, w = "qp", (layer["qp"], layer["qp2"])
-    want = torch.cat([F.linear(x, t) for t in w], dim=-1).float()
+    name, other = ("ip", "ba") if key.layers[li] == "gdn" else ("qp", "qp2")
+    want = torch.cat([F.linear(x, layer[k]) for k in (name, other)], dim=-1).float()
     out = _mailbox(runner, key, li, name, want.numel() // 2, tag)[0]
     got = out.view(torch.bfloat16).view_as(want).float()
     rel = (got - want).norm() / want.norm()

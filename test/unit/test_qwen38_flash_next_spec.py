@@ -234,19 +234,6 @@ def test_the_draft_wrapper_runs_the_forward_it_wraps(fb, as_kwarg):
     assert lm.ran == [fb.forward_mode.name] and runner.launched == []
 
 
-@pytest.mark.parametrize(
-    "mode, tokens", [("DECODE", 1), ("DRAFT_EXTEND_V2", q38.TOKENS)]
-)
-def test_fp8_draft_keeps_larger_batches_on_stock(mode, tokens):
-    lm, runner = _wrapped()
-    runner.max_reqs = q38._serving_max_reqs(_replace(VL, quantization_config=FP8_QUANT))
-    for r in (runner.max_reqs, runner.max_reqs + 1):
-        fb = _step(mode, r, r * tokens)
-        lm.forward(fb.input_ids, "p", fb)
-    assert runner.launched == [(mode, runner.max_reqs)]
-    assert lm.ran == [mode]
-
-
 def test_a_draft_step_with_input_embeds_is_refused():
     lm, runner = _wrapped()
     fb = _step("DECODE", 2, 2)
@@ -346,20 +333,24 @@ def test_a_draft_step_on_shared_sparse_indices_is_refused(monkeypatch, hybrid):
     assert runner.launched == [("DECODE", 2)]
 
 
-def test_fp8_draft_uses_the_active_backend_index_buffers(monkeypatch):
+@pytest.mark.parametrize("shared", [False, True])
+def test_fp8_draft_routes_and_passes_shared_buffers(monkeypatch, shared):
     lm, runner = _wrapped()
     runner.block_fp8 = True
-    runner.max_reqs = q38.FP8_MAX_R
+    runner.max_reqs = q38._serving_max_reqs(_replace(VL, quantization_config=FP8_QUANT))
+    R = 2
     state = SimpleNamespace(indices=object(), captured_len=object())
-    get_state = mock.Mock(return_value=state)
+    buffers = (state.indices, state.captured_len) if shared else None
+    get_state = mock.Mock(return_value=state if shared else None)
     monkeypatch.setattr(mtp, "_mtp_sparse_indices", get_state)
-    for mode, R, rows in (("DRAFT_EXTEND_V2", 2, 8), ("DECODE", 2, 2)):
-        fb = _step(mode, R, rows)
+    for mode, tokens in (("DRAFT_EXTEND_V2", q38.TOKENS), ("DECODE", 1)):
+        fb = _step(mode, R, R * tokens)
         lm.forward(fb.input_ids, "p", fb)
-        assert runner.mtp_state == (state.indices, state.captured_len)
-    R = q38.FP8_MAX_R + 1
-    fb = _step("DECODE", R, R)
-    assert lm.forward(fb.input_ids, "p", fb) == "the model's forward"
+        assert runner.mtp_state == buffers
+        fb = _step(mode, R + 1, (R + 1) * tokens)
+        assert lm.forward(fb.input_ids, "p", fb) == "the model's forward"
+    assert runner.launched == [("DRAFT_EXTEND_V2", R), ("DECODE", R)]
+    assert lm.ran == ["DRAFT_EXTEND_V2", "DECODE"]
     assert get_state.call_count == 2
 
 
